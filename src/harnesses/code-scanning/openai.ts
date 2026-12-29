@@ -27,6 +27,10 @@ export interface AgentOptions<T> {
   beforeRequest?: () => Promise<void>;
   onFinish?: (reason: "completed" | "tool_limit") => void;
 }
+/** The account's own allowance ran out: retrying shortly cannot help, so a scan pauses and Resume continues it. */
+export class ProviderLimitError extends Error {
+  constructor(message: string) { super(message); this.name = "ProviderLimitError"; }
+}
 export interface AgentClient { run<T>(options: AgentOptions<T>): Promise<T> }
 
 /** Budget wording for a non-scan agent (`options.system` set); scans keep their own text. */

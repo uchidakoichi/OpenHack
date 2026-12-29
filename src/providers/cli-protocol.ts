@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ProviderLimitError } from "../harnesses/code-scanning/openai";
 import { scanToolSet, type ToolCall, type ToolSet } from "../harnesses/code-scanning/tools";
 
 export interface Envelope<T> { toolCalls: ToolCall[]; result: T | null }
@@ -20,8 +21,27 @@ function parsed(line: string): JsonRecord | undefined {
   try { const item = record(JSON.parse(line)); if (!item) throw new Error(); return item; }
   catch { throw new Error("Subscription CLI returned an invalid JSON event."); }
 }
+/** What Claude Code reported before its failing result event. */
+interface ClaudeFailure { kind?: string; limited?: boolean }
+const code = (value: unknown) => typeof value === "string" && /^[a-z_]{1,40}$/.test(value) ? value : undefined;
+/**
+ * Keeps only fixed codes and the CLI's own usage-limit line. The rest of a provider error
+ * may quote source or secrets, so it is never copied into a report or a log.
+ */
+function claudeFailure(event: JsonRecord, seen: ClaudeFailure): Error {
+  const status = typeof event.api_error_status === "number" && Number.isInteger(event.api_error_status) ? event.api_error_status : undefined;
+  if (event.is_error === true && (status === 429 || seen.kind === "rate_limit" || seen.kind === "billing_error")) {
+    const text = typeof event.result === "string" ? event.result : "";
+    const line = /^You['’]ve hit your ((?:[A-Za-z0-9'’ -]{1,40} )?limit|team['’]s shared budget)\b(?:[^\n]*?\bresets ([A-Za-z0-9:, ]{1,30}(?:\([A-Za-z0-9_+\/-]{1,40}\))?))?/.exec(text);
+    const empty = /^(?:You['’]re|Your organization is) (out of (?:usage credits|extra usage))\b|^(Credit balance is too low)\b/.exec(text);
+    const detail = line ? `${line[1]}${line[2] ? `, resets ${line[2].trim()}` : ""}` : empty?.[1] ?? empty?.[2]?.toLowerCase();
+    if (detail || seen.limited || seen.kind === "billing_error") return new ProviderLimitError(`Claude Code reached its usage limit${detail ? ` (${detail})` : ""}.`);
+  }
+  const details = [event.subtype === "success" ? undefined : code(event.subtype), seen.kind, status === undefined ? undefined : `HTTP ${status}`].filter(Boolean).join(", ");
+  return new Error(`Claude Code could not complete this request${details ? ` (${details})` : ""}. Check subscription access and model availability.`);
+}
 /** Fail closed on reported native actions; StructuredOutput only serializes the schema result. */
-export function inspectEvent(provider: "codex" | "claude", line: string): void {
+export function inspectEvent(provider: "codex" | "claude", line: string, seen: ClaudeFailure = {}): void {
   const event = parsed(line); if (!event) return;
   if (provider === "codex") {
     if (!["thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed", "turn.failed", "error"].includes(String(event.type))) throw new Error("Codex emitted an unsupported event; the scan was stopped.");
@@ -44,7 +64,7 @@ export function inspectEvent(provider: "codex" | "claude", line: string): void {
       const content = record(value);
       if (content?.type === "tool_use" && content.name !== "StructuredOutput") throw new Error("Claude Code attempted a native tool action. The scan was stopped.");
     }
-    if (event.type === "result" && (event.is_error === true || event.subtype !== "success")) throw new Error("Claude Code could not complete this request. Check subscription access and model availability.");
+    if (event.type === "result" && (event.is_error === true || event.subtype !== "success")) throw claudeFailure(event, seen);
   }
 }
 /** Raised only after an isolated Claude invocation requests our exact typed source operations. */
@@ -84,6 +104,7 @@ function sourceIssues(name: string, index: number, issues: readonly z.core.$ZodI
 export function createClaudeProtocolMonitor(toolSet: ToolSet = scanToolSet): (line: string) => void {
   let isolated = false;
   let pending: ClaudeSourceRequest | ClaudeSourceCorrection | undefined;
+  const seen: ClaudeFailure = {};
   const observe = (line: string): void => {
     const event = parsed(line);
     if (!event) return;
@@ -100,7 +121,9 @@ export function createClaudeProtocolMonitor(toolSet: ToolSet = scanToolSet): (li
       return;
     }
     if ((event.type === "assistant" || event.type === "result") && !isolated) throw new Error("Claude Code did not confirm the required isolated tool configuration.");
+    if (event.type === "rate_limit_event" && record(event.rate_limit_info)?.status === "rejected") seen.limited = true;
     if (event.type === "assistant") {
+      seen.kind = code(event.error) ?? seen.kind;
       const message = record(event.message);
       const calls = Array.isArray(message?.content) ? message.content.map(record).filter(item => item?.type === "tool_use") : [];
       if (calls.some(call => call?.name !== "StructuredOutput")) {
@@ -124,7 +147,7 @@ export function createClaudeProtocolMonitor(toolSet: ToolSet = scanToolSet): (li
         throw pending;
       }
     }
-    inspectEvent("claude", line);
+    inspectEvent("claude", line, seen);
   };
   return line => {
     try { observe(line); }

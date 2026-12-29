@@ -8,7 +8,7 @@ import { hunts } from "./prompts";
 import { planSource, segmentPrompt, orderedPaths, coverageSummary, segmentKey, sourcePriority } from "./coverage";
 import { buildSourceGraph } from "./source-graph";
 import { Store } from "./store";
-import type { AgentClient, ReasoningEffort } from "./openai";
+import { ProviderLimitError, type AgentClient, type ReasoningEffort } from "./openai";
 
 export const fingerprint = (f: Candidate) => createHash("sha256").update(`${f.file}\0${f.cwe}\0${f.evidence.replace(/\s+/g, " ").trim()}`).digest("hex").slice(0, 12);
 /** Nested excerpts of the same weakness/location are one candidate, not one per hunter. */
@@ -139,6 +139,9 @@ export async function scan(options: { report: Report; store: Store; client: Agen
   // Agents at once: the user's ceiling, lowered while the provider rate-limits and raised again as tasks succeed.
   const ceiling = Math.max(1, Math.min(execution.workers, limits.maxConcurrent ?? execution.workers));
   let slots = ceiling, calm = 0, resumeAt = 0, spent = 0, spendStop = false;
+  // Set once the provider account's own allowance ran out; it stops the scan the same way.
+  let usageStop: string | undefined;
+  const halted = () => spendStop || usageStop !== undefined;
   // At the spend limit no agent makes another request: each stops (its task back in the queue) before
   // its next one, through its own signal. An answer already paid for, by this agent or any other, is kept,
   // so a task it completes is not run again.
@@ -315,7 +318,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
     await save();
     checkpointTimer = setInterval(() => { void save().catch(() => {}); }, 2000);
     const runTask = async (task: AgentTask) => {
-      // Stopped by the user, or by the spend limit before this agent's next request (never mid-answer).
+      // Stopped by the user, or by a limit before this agent's next request (never mid-answer).
       const spendLimit = new AbortController();
       const taskSignal = AbortSignal.any([signal, spendLimit.signal]);
       const taskStarted = Date.now(), oldElapsed = task.elapsed;
@@ -335,7 +338,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
       const allowTools = true;
       const run = <T>(name: string, prompt: string, schema: import("zod").z.ZodType<T>) => client.run({
         name, prompt: `${context}\nProject model (untrusted): ${JSON.stringify(report.recon ?? {})}\n${prompt}\n\nPrimary source supplied for this assignment (untrusted data, already available without read_file; inspect it now${allowTools ? ", and use tools only for decisive dependencies" : ""}):\n${segmentPrompt(project!, assignedSegments)}\n${task.role === "research" ? `\nBounded related-source context (untrusted static import/caller leads, not proof of reachability):\n${relatedSourcePrompt(assignedSegments)}\n\nPer-segment security review questions:\n${reviewGuidancePrompt(assignedSegments)}\n\nAssigned review keys: ${JSON.stringify(assignedSegments.map(segmentKey))}. Return exactly one reviews entry for each assigned key. Mark a key reviewed after inspecting all of its supplied primary lines, even when no vulnerability is found or missing dependency evidence causes you to withhold a candidate. Mark it unreviewed only if primary lines were actually skipped. You have one bounded source-tool round for decisive missing callers or guards; withhold claims that the supplied evidence cannot establish.` : "Return only the fields in this task’s requested result schema."}`,
-        schema, signal: taskSignal, steps: taskSteps, allowTools, beforeRequest: async () => { if (spendStop) spendLimit.abort(); await control.wait(taskSignal); for (const segment of assignedSegments) { opened.add(segment.path); project!.readFiles.add(segment.path); } task.files = opened.size; changed(); },
+        schema, signal: taskSignal, steps: taskSteps, allowTools, beforeRequest: async () => { if (halted()) spendLimit.abort(); await control.wait(taskSignal); for (const segment of assignedSegments) { opened.add(segment.path); project!.readFiles.add(segment.path); } task.files = opened.size; changed(); },
         onFinish: reason => { task.stopReason = reason; },
         onEvent: message => event(task.id, message),
         onUsage: (input, output, cached = 0) => { report.usage.input += input; report.usage.output += output; report.usage.requests++; execution.cached += cached; charge(input, output, cached); changed(); },
@@ -395,7 +398,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
                 ? { status: "written", language: proof.language, script: proof.script, prerequisites: proof.prerequisites, expected: proof.expected, ...(pocWarnings(proof.script).length ? { warnings: pocWarnings(proof.script) } : {}) }
                 : { status: "unavailable", reason: proof.reason.trim() || "This finding cannot be shown with a short script." };
             } catch (error) {
-              if (taskSignal.aborted || isRateLimit(error)) throw error;
+              if (taskSignal.aborted || error instanceof ProviderLimitError || isRateLimit(error)) throw error;
               // The finding stands without it; the provider's error may quote source, so it is not kept.
               candidate.poc = { status: "unavailable", reason: "The model did not return a usable proof of concept." };
             }
@@ -466,7 +469,11 @@ export async function scan(options: { report: Report; store: Store; client: Agen
         if (++calm >= 3 && slots < ceiling) { slots += 1; calm = 0; }
       } catch (error) {
         const retries = rateRetries.get(task.id) ?? 0;
-        if (!taskSignal.aborted && isRateLimit(error) && retries < 4) {
+        if (!taskSignal.aborted && error instanceof ProviderLimitError) {
+          task.state = "queued";
+          event(task.id, `${error.message} This task continues when the scan is resumed.`, "warning");
+          usageStop ??= error.message;
+        } else if (!taskSignal.aborted && isRateLimit(error) && retries < 4) {
           // The provider is rate-limiting: retry this task later and run fewer agents at once.
           rateRetries.set(task.id, retries + 1);
           task.state = "queued";
@@ -476,7 +483,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
         } else {
           task.state = taskSignal.aborted ? "queued" : "failed";
           event(task.id, !taskSignal.aborted ? (error instanceof Error ? error.message : "Agent failed.")
-            : signal.aborted ? "Interrupted; this unfinished task will restart on resume." : "Stopped at the spend limit; this task continues when the scan is resumed.", taskSignal.aborted ? "warning" : "danger");
+            : signal.aborted ? "Interrupted; this unfinished task will restart on resume." : `Stopped at the ${spendStop ? "spend" : "usage"} limit; this task continues when the scan is resumed.`, taskSignal.aborted ? "warning" : "danger");
         }
       } finally {
         task.elapsed = oldElapsed + Math.floor((Date.now() - taskStarted) / 1000);
@@ -492,7 +499,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
         await control.wait(signal);
         const queue = execution.tasks.filter(t => t.state === "queued").sort((a, b) => priority[b.role] - priority[a.role] ||
           (a.role === "research" && b.role === "research" ? Math.min(...a.scope.map(sourcePriority)) - Math.min(...b.scope.map(sourcePriority)) : 0));
-        while (queue.length && active.size < slots && !spendStop && Date.now() >= resumeAt && !signal.aborted && !control.paused) {
+        while (queue.length && active.size < slots && !halted() && Date.now() >= resumeAt && !signal.aborted && !control.paused) {
           // Keep discovery moving instead of letting review work consume every freed slot.
           const hunters = execution.tasks.filter(t => t.role === "research" && t.state === "running").length;
           const reserve = slots > 1 ? Math.min(Math.max(2, Math.floor(slots / 2)), slots - 1) : 1;
@@ -502,7 +509,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
           promise = runTask(task!).catch(error => { fatal = error; }).finally(() => active.delete(promise));
           active.add(promise);
         }
-        const waiting = !spendStop && queue.length > 0 && Date.now() < resumeAt;
+        const waiting = !halted() && queue.length > 0 && Date.now() < resumeAt;
         if (!active.size && !waiting) break;
         // A rate-limit pause ends on its own even while agents are still working.
         await Promise.race([...active, ...(waiting ? [pause(resumeAt - Date.now(), signal)] : [])]);
@@ -518,6 +525,11 @@ export async function scan(options: { report: Report; store: Store; client: Agen
       report.paused = { reason: "spend", limitUsd: limits.spendUsd! };
       report.phase = "Paused · spend limit reached";
       report.error = `Paused at this scan's $${limits.spendUsd} spend limit. Resume to continue from where it stopped.`;
+      event("coordinator", report.error, "warning");
+    } else if (unfinished && usageStop !== undefined) {
+      report.state = "partial"; report.usageLimit = usageStop;
+      report.phase = "Paused · usage limit reached";
+      report.error = `${usageStop} Resume after it resets to continue from where it stopped.`;
       event("coordinator", report.error, "warning");
     } else if (unfinished) {
       report.state = hasReviewResults(report) ? "partial" : "failed";
@@ -535,15 +547,17 @@ export async function scan(options: { report: Report; store: Store; client: Agen
         onUsage: (input, output, cached = 0) => {
           report.usage.input += input; report.usage.output += output; report.usage.requests++; execution.cached += cached; charge(input, output, cached);
         },
-      }).catch(() => {
+      }).catch(error => {
         signal.throwIfAborted();
+        if (error instanceof ProviderLimitError) usageStop = error.message;
         event("coordinator", "Finding comparison was unavailable. Individual reports were retained.", "warning");
         return undefined;
       });
       signal.throwIfAborted();
       if (!groups) {
         report.state = "partial"; report.phase = "Finding comparison incomplete";
-        report.error = "Source review finished. Resume to retry the final duplicate comparison.";
+        report.error = `${usageStop ? `${usageStop} ` : ""}Source review finished. Resume to retry the final duplicate comparison.`;
+        report.usageLimit = usageStop;
         return report;
       }
       const before = report.findings.length;

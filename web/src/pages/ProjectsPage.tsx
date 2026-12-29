@@ -127,7 +127,7 @@ export function ProjectsPage({
                           <Tooltip content={dateTime(project.latest.startedAt)}>
                             <span tabIndex={0}>{relative(project.latest.startedAt)}</span>
                           </Tooltip>
-                          <Status value={project.latest.paused ? "paused" : project.latest.state} />
+                          <Status value={project.latest.paused || project.latest.usageLimit ? "paused" : project.latest.state} />
                         </span>
                       </td>
                       <td className="muted">{project.scans}</td>
