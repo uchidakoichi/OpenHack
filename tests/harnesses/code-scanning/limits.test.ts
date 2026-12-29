@@ -183,10 +183,11 @@ test("a used-up provider allowance pauses the scan without retries, and Resume c
     await run();
     expect(calls).toBeLessThanOrEqual(2);
     expect(report.state).toBe("partial");
-    expect(report.paused).toEqual({ reason: "usage", detail: "Claude Code reached its usage limit (5-hour limit, resets 7pm)." });
+    expect(report.usageLimit).toBe("Claude Code reached its usage limit (5-hour limit, resets 7pm).");
+    expect(report.paused).toBeUndefined(); // older versions reject any other pause reason
     expect(report.execution!.tasks.some(t => t.state === "failed")).toBe(false);
-    expect((await store.latest(report.id)).paused).toEqual(report.paused);
-    used = false; report.paused = undefined; (report as { state: string }).state = "running";
+    expect((await store.latest(report.id)).usageLimit).toBe(report.usageLimit);
+    used = false; report.usageLimit = undefined; (report as { state: string }).state = "running";
     await run();
     expect(report.state).toBe("complete");
   } finally { await rm(root, { recursive: true, force: true }); }

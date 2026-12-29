@@ -435,7 +435,7 @@ export class LocalWorkspace {
       if (this.checkProvider) await requireProvider(settings.provider, credentials, settings.customEndpoints ?? []);
       const client = this.clientFactory(settings, effectiveCredentials(credentials));
       report.execution.steps = settings.steps;
-      report.state = "running"; report.phase = "Resuming scan"; report.finishedAt = undefined; report.error = undefined; report.paused = undefined;
+      report.state = "running"; report.phase = "Resuming scan"; report.finishedAt = undefined; report.error = undefined; report.paused = undefined; report.usageLimit = undefined;
       this.launch(report, settings, client, await this.scanLimits(settings));
       return structuredClone(report);
     });

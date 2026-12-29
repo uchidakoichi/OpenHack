@@ -337,7 +337,7 @@ function Overview({ scan }: { scan: Report }) {
             </Tooltip>
           </Fact>
           <Fact label="Status">
-            <Status value={scan.paused ? "paused" : scan.state} />
+            <Status value={scan.paused || scan.usageLimit ? "paused" : scan.state} />
           </Fact>
           <Fact label="Started">{dateTime(scan.startedAt)}</Fact>
           <Fact label="Duration">
@@ -429,7 +429,7 @@ export function ScanDetail({
             </h1>
           </Tooltip>
           <span className="scan-bar-meta">
-            <Status value={scan.paused ? "paused" : scan.state} />
+            <Status value={scan.paused || scan.usageLimit ? "paused" : scan.state} />
             <span className="fact-provider">
               <ProviderIcon provider={provider} size={12} />
               <code>{scan.model}</code>
@@ -512,13 +512,13 @@ export function ScanDetail({
         </button>
       </nav>
       <ErrorBanner message={error} />
-      {scan.paused && scan.state !== "running" && (
+      {(scan.paused || scan.usageLimit) && scan.state !== "running" && (
         <div className="scan-running-notice" role="status">
           <CircleAlert size={14} aria-hidden="true" />
           <span>
-            {scan.paused.reason === "spend"
+            {scan.paused
               ? `Paused at this scan's $${scan.paused.limitUsd} spend limit. Resume continues from where it stopped, with a fresh $${scan.paused.limitUsd}; nothing is lost or repeated.`
-              : `${scan.paused.detail} Resume after it resets to continue from where it stopped; nothing is lost or repeated.`}
+              : `${scan.usageLimit} Resume after it resets to continue from where it stopped; nothing is lost or repeated.`}
           </span>
           <Button className="button" disabled={busy} onClick={() => onAction("resume")}>
             <Play size={11} />

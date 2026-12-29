@@ -596,6 +596,11 @@ test("a failed Claude request reports only fixed codes and the usage-limit line"
   expect(limit.message).toBe("Claude Code reached its usage limit (5-hour limit, resets 9:30pm (Asia/Tokyo)).");
   expect(failure({api_error_status: 429, result: "You've hit your monthly spend limit · raise it at https://example.test"}).message).toBe("Claude Code reached its usage limit (monthly spend limit).");
   expect(failure({api_error_status: 429, result: "secret"}, {type: "rate_limit_event", rate_limit_info: {status: "rejected"}})).toBeInstanceOf(ProviderLimitError);
+  for (const [text, detail] of [["You've hit your limit · resets 7pm", "limit, resets 7pm"], ["You're out of usage credits. Add more", "out of usage credits"], ["Your organization is out of usage credits", "out of usage credits"]] as const) {
+    expect(failure({api_error_status: 429, result: text}).message).toBe(`Claude Code reached its usage limit (${detail}).`);
+  }
+  expect(failure({result: "Credit balance is too low"}, said("billing_error")).message).toBe("Claude Code reached its usage limit (credit balance is too low).");
+  expect(failure({result: "secret source"}, said("billing_error")).message).toBe("Claude Code reached its usage limit.");
   const busy = failure({api_error_status: 429, result: "secret source"}, said("rate_limit"));
   expect(busy).not.toBeInstanceOf(ProviderLimitError);
   expect(busy.message).toBe("Claude Code could not complete this request (rate_limit, HTTP 429). Check subscription access and model availability.");

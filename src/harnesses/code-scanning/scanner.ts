@@ -527,7 +527,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
       report.error = `Paused at this scan's $${limits.spendUsd} spend limit. Resume to continue from where it stopped.`;
       event("coordinator", report.error, "warning");
     } else if (unfinished && usageStop !== undefined) {
-      report.state = "partial"; report.paused = { reason: "usage", detail: usageStop };
+      report.state = "partial"; report.usageLimit = usageStop;
       report.phase = "Paused · usage limit reached";
       report.error = `${usageStop} Resume after it resets to continue from where it stopped.`;
       event("coordinator", report.error, "warning");
@@ -557,7 +557,7 @@ export async function scan(options: { report: Report; store: Store; client: Agen
       if (!groups) {
         report.state = "partial"; report.phase = "Finding comparison incomplete";
         report.error = `${usageStop ? `${usageStop} ` : ""}Source review finished. Resume to retry the final duplicate comparison.`;
-        if (usageStop) report.paused = { reason: "usage", detail: usageStop };
+        report.usageLimit = usageStop;
         return report;
       }
       const before = report.findings.length;

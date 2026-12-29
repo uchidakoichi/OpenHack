@@ -31,8 +31,11 @@ const code = (value: unknown) => typeof value === "string" && /^[a-z_]{1,40}$/.t
 function claudeFailure(event: JsonRecord, seen: ClaudeFailure): Error {
   const status = typeof event.api_error_status === "number" && Number.isInteger(event.api_error_status) ? event.api_error_status : undefined;
   if (event.is_error === true && (status === 429 || seen.kind === "rate_limit" || seen.kind === "billing_error")) {
-    const line = typeof event.result === "string" ? /^You['’]ve hit your ([A-Za-z0-9'’ -]{1,40} limit|team['’]s shared budget)\b(?:[^\n]*?\bresets ([A-Za-z0-9:, ]{1,30}(?:\([A-Za-z0-9_+\/-]{1,40}\))?))?/.exec(event.result) : null;
-    if (line || seen.limited) return new ProviderLimitError(`Claude Code reached its usage limit${line ? ` (${line[1]}${line[2] ? `, resets ${line[2].trim()}` : ""})` : ""}.`);
+    const text = typeof event.result === "string" ? event.result : "";
+    const line = /^You['’]ve hit your ((?:[A-Za-z0-9'’ -]{1,40} )?limit|team['’]s shared budget)\b(?:[^\n]*?\bresets ([A-Za-z0-9:, ]{1,30}(?:\([A-Za-z0-9_+\/-]{1,40}\))?))?/.exec(text);
+    const empty = /^(?:You['’]re|Your organization is) (out of (?:usage credits|extra usage))\b|^(Credit balance is too low)\b/.exec(text);
+    const detail = line ? `${line[1]}${line[2] ? `, resets ${line[2].trim()}` : ""}` : empty?.[1] ?? empty?.[2]?.toLowerCase();
+    if (detail || seen.limited || seen.kind === "billing_error") return new ProviderLimitError(`Claude Code reached its usage limit${detail ? ` (${detail})` : ""}.`);
   }
   const details = [event.subtype === "success" ? undefined : code(event.subtype), seen.kind, status === undefined ? undefined : `HTTP ${status}`].filter(Boolean).join(", ");
   return new Error(`Claude Code could not complete this request${details ? ` (${details})` : ""}. Check subscription access and model availability.`);
