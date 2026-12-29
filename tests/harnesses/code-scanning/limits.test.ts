@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { newReport, scan } from "../../../src/harnesses/code-scanning/scanner";
 import { Store } from "../../../src/harnesses/code-scanning/store";
-import type { AgentClient, AgentOptions } from "../../../src/harnesses/code-scanning/openai";
+import { ProviderLimitError, type AgentClient, type AgentOptions } from "../../../src/harnesses/code-scanning/openai";
 const recon = { overview: "Fixture", stack: [], entryPoints: [], trustBoundaries: [], risks: [] };
 
 async function project(files = 40) {
@@ -166,5 +166,28 @@ test("resuming a scan whose earlier requests have no recorded cost keeps the cos
     expect(report.state).toBe("complete");
     expect(report.usage.requests).toBeGreaterThan(5);
     expect(report.usage.costUsd).toBeUndefined();
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 20000);
+
+test("a used-up provider allowance pauses the scan without retries, and Resume continues it", async () => {
+  const root = await project(40);
+  try {
+    let calls = 0, used = true;
+    const client: AgentClient = { async run<T>(o: AgentOptions<T>) {
+      await o.beforeRequest?.(); o.signal?.throwIfAborted();
+      if (o.name !== "Recon" && used) { calls++; throw new ProviderLimitError("Claude Code reached its usage limit (5-hour limit, resets 7pm)."); }
+      return o.schema.parse(withReviews(o.name === "Recon" ? recon : { findings: [] }, o.prompt));
+    } };
+    const report = newReport(root, "test"), store = new Store(root, join(root, ".openhack"));
+    const run = () => scan({ report, store, client, steps: 8, workers: 2, signal: AbortSignal.timeout(15000), onChange() {} });
+    await run();
+    expect(calls).toBeLessThanOrEqual(2);
+    expect(report.state).toBe("partial");
+    expect(report.paused).toEqual({ reason: "usage", detail: "Claude Code reached its usage limit (5-hour limit, resets 7pm)." });
+    expect(report.execution!.tasks.some(t => t.state === "failed")).toBe(false);
+    expect((await store.latest(report.id)).paused).toEqual(report.paused);
+    used = false; report.paused = undefined; (report as { state: string }).state = "running";
+    await run();
+    expect(report.state).toBe("complete");
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 20000);

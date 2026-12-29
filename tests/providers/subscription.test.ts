@@ -8,7 +8,7 @@ import { subscriptionEnvironment, runCli, type CliRequest, type CliRunner } from
 import { parseAnswer, inspectEvent, createClaudeProtocolMonitor, ClaudeSourceRequest, ClaudeSourceCorrection } from "../../src/providers/cli-protocol";
 import { scanTools, parseScanToolArguments, type ScanToolName, type ScanToolCall } from "../../src/harnesses/code-scanning/tools";
 import { reconSchema } from "../../src/harnesses/code-scanning/types";
-import type { AgentOptions } from "../../src/harnesses/code-scanning/openai";
+import { ProviderLimitError, type AgentOptions } from "../../src/harnesses/code-scanning/openai";
 
 const schema = z.object({summary: z.string()});
 function options(overrides: Partial<AgentOptions<z.infer<typeof schema>>> = {}): AgentOptions<z.infer<typeof schema>> {
@@ -582,3 +582,24 @@ test("real non-newline conflicting tail invalidates known-argument correction", 
     expect(failure).toBeInstanceOf(ClaudeSourceCorrection); expect((failure as ClaudeSourceCorrection).recoverable).toBe(false);
   } finally {await rm(directory, {recursive: true, force: true});}
 }, 15000);
+
+test("a failed Claude request reports only fixed codes and the usage-limit line", () => {
+  const failure = (result: Record<string, unknown>, ...before: Record<string, unknown>[]) => {
+    const observe = createClaudeProtocolMonitor(); observe(isolatedClaudeInit);
+    for (const event of before) observe(JSON.stringify(event));
+    try { observe(JSON.stringify({type: "result", subtype: "success", is_error: true, ...result})); } catch (error) { return error as Error; }
+    throw new Error("The failure was not reported.");
+  };
+  const said = (error: string) => ({type: "assistant", error, message: {content: [{type: "text", text: "secret source"}]}});
+  const limit = failure({api_error_status: 429, result: "You've hit your 5-hour limit · resets 9:30pm (Asia/Tokyo) · out of usage credits"}, said("rate_limit"));
+  expect(limit).toBeInstanceOf(ProviderLimitError);
+  expect(limit.message).toBe("Claude Code reached its usage limit (5-hour limit, resets 9:30pm (Asia/Tokyo)).");
+  expect(failure({api_error_status: 429, result: "You've hit your monthly spend limit · raise it at https://example.test"}).message).toBe("Claude Code reached its usage limit (monthly spend limit).");
+  expect(failure({api_error_status: 429, result: "secret"}, {type: "rate_limit_event", rate_limit_info: {status: "rejected"}})).toBeInstanceOf(ProviderLimitError);
+  const busy = failure({api_error_status: 429, result: "secret source"}, said("rate_limit"));
+  expect(busy).not.toBeInstanceOf(ProviderLimitError);
+  expect(busy.message).toBe("Claude Code could not complete this request (rate_limit, HTTP 429). Check subscription access and model availability.");
+  expect(failure({api_error_status: 401, result: "secret source"}, said("authentication_failed")).message).toContain("(authentication_failed, HTTP 401)");
+  // Only a reported API limit counts, and a value that is not a plain code is dropped.
+  expect(failure({result: "You've hit your session limit"}, said("secret source!")).message).toBe("Claude Code could not complete this request. Check subscription access and model availability.");
+});
